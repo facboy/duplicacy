@@ -2650,7 +2650,7 @@ func (manager *SnapshotManager) CheckSnapshot(snapshot *Snapshot) (err error) {
 // are snapshot files.
 func (manager *SnapshotManager) DownloadFile(path string, derivationKey string) (content []byte) {
 
-	if manager.storage.IsCacheNeeded() {
+	if manager.snapshotCache != nil && manager.storage.IsCacheNeeded() {
 		manager.fileChunk.Reset(false)
 		err := manager.snapshotCache.DownloadFile(0, path, manager.fileChunk)
 		if err == nil && len(manager.fileChunk.GetBytes()) > 0 {
@@ -2676,7 +2676,10 @@ func (manager *SnapshotManager) DownloadFile(path string, derivationKey string) 
 		return nil
 	}
 
-	if rewriteNeeded && manager.chunkOperator.rewriteChunks {
+	// The chunk operator may not exist yet: backup and restore read the snapshot file before creating it, and a file
+	// whose erasure-coded shard had to be reconstructed still asks for a rewrite.  Those two commands skip the rewrite,
+	// exactly as list does, whose operator is created with rewriteChunks false.
+	if rewriteNeeded && manager.chunkOperator != nil && manager.chunkOperator.rewriteChunks {
 
 		newChunk := manager.config.GetChunk()
 		newChunk.Reset(true)
@@ -2693,9 +2696,11 @@ func (manager *SnapshotManager) DownloadFile(path string, derivationKey string) 
 		manager.config.PutChunk(newChunk)
 	}
 
-	err = manager.snapshotCache.UploadFile(0, path, manager.fileChunk.GetBytes())
-	if err != nil {
-		LOG_WARN("DOWNLOAD_FILE_CACHE", "Failed to add the file %s to the snapshot cache: %v", path, err)
+	if manager.snapshotCache != nil && manager.storage.IsCacheNeeded() {
+		err = manager.snapshotCache.UploadFile(0, path, manager.fileChunk.GetBytes())
+		if err != nil {
+			LOG_WARN("DOWNLOAD_FILE_CACHE", "Failed to add the file %s to the snapshot cache: %v", path, err)
+		}
 	}
 
 	LOG_DEBUG("DOWNLOAD_FILE", "Downloaded file %s", path)
@@ -2708,7 +2713,7 @@ func (manager *SnapshotManager) UploadFile(path string, derivationKey string, co
 	manager.fileChunk.Reset(false)
 	manager.fileChunk.Write(content)
 
-	if manager.storage.IsCacheNeeded() {
+	if manager.snapshotCache != nil && manager.storage.IsCacheNeeded() {
 		err := manager.snapshotCache.UploadFile(0, path, manager.fileChunk.GetBytes())
 		if err != nil {
 			LOG_WARN("UPLOAD_CACHE", "Failed to cache the file %s: %v", path, err)

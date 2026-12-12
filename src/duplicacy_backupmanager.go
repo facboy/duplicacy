@@ -1007,14 +1007,16 @@ func (manager *BackupManager) UploadSnapshot(chunkOperator *ChunkOperator, top s
 	numberOfNewMetadataChunks int, totalUploadedMetadataChunkSize int64,
 	totalUploadedMetadataChunkBytes int64) {
 
+	var newMetadataChunks int64
+
 	uploadCompletionFunc := func(chunk *Chunk, chunkIndex int, inCache bool, chunkSize int, uploadSize int) {
 		if inCache {
 			LOG_DEBUG("CHUNK_CACHE", "Skipped metadata chunk %s in cache", chunk.GetID())
 		} else {
 			if uploadSize > 0 {
-				numberOfNewMetadataChunks++
-				totalUploadedMetadataChunkSize += int64(chunkSize)
-				totalUploadedMetadataChunkBytes += int64(uploadSize)
+				atomic.AddInt64(&newMetadataChunks, 1)
+				atomic.AddInt64(&totalUploadedMetadataChunkSize, int64(chunkSize))
+				atomic.AddInt64(&totalUploadedMetadataChunkBytes, int64(uploadSize))
 			} else {
 				LOG_DEBUG("CHUNK_EXIST", "Skipped metadata chunk %s in the storage", chunk.GetID())
 			}
@@ -1142,7 +1144,7 @@ func (manager *BackupManager) UploadSnapshot(chunkOperator *ChunkOperator, top s
 	if !manager.config.dryRun {
 		manager.SnapshotManager.UploadFile(path, path, description)
 	}
-	return totalMetadataChunkSize, numberOfNewMetadataChunks, totalUploadedMetadataChunkSize, totalUploadedMetadataChunkBytes
+	return totalMetadataChunkSize, int(atomic.LoadInt64(&newMetadataChunks)), atomic.LoadInt64(&totalUploadedMetadataChunkSize), atomic.LoadInt64(&totalUploadedMetadataChunkBytes)
 }
 
 // Restore downloads a file from the storage.  If 'inPlace' is false, the download file is saved first to a temporary
