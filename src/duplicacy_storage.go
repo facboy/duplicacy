@@ -50,6 +50,11 @@ type Storage interface {
 	// 'chunks/', plus 'metadata/' if metadata chunks are stored separately.
 	GetChunkDirectories() []string
 
+	// ChunkPath returns the path the chunk with the specified id is stored at, without looking for it.  It is the
+	// path FindChunk returns when it doesn't find the chunk.  'isMetadata' selects the top-level directory, as in
+	// FindChunk.
+	ChunkPath(chunkID string, isMetadata bool) (filePath string, err error)
+
 	// DownloadFile reads the file at 'filePath' into the chunk.
 	DownloadFile(threadIndex int, filePath string, chunk *Chunk) (err error)
 
@@ -148,6 +153,14 @@ func (storage *StorageBase) GetChunkDirectories() []string {
 	return []string{chunkDir}
 }
 
+// emptyListing is what ListFiles returns when the directory it was asked for doesn't exist.  A missing directory is
+// the same as an empty directory: it happens when a snapshot id has never been backed up, and the callers treat the
+// two cases alike.  Each backend still asserts its own "not found" error, since only it knows how that error is
+// spelled.
+func emptyListing() ([]string, []int64, error) {
+	return nil, nil, nil
+}
+
 // SetRateLimits sets the maximum download and upload rates
 func (storage *StorageBase) SetRateLimits(downloadRateLimit int, uploadRateLimit int) {
 	storage.DownloadRateLimit = downloadRateLimit
@@ -214,6 +227,29 @@ func (storage *StorageBase) SetNestingLevels(config *Config) {
 		}
 	}
 	LOG_ERROR("STORAGE_NESTING", "The write level %d isn't in the read levels %v", storage.readLevels, storage.writeLevel)
+}
+
+// ChunkPath returns the path the chunk with the specified id is stored at, at the write level: the path FindChunk
+// returns when the chunk isn't found.
+func (storage *StorageBase) ChunkPath(chunkID string, isMetadata bool) (filePath string, err error) {
+
+	topDir := storage.GetChunkDirectory(isMetadata)
+	readLevels, writeLevel := storage.readLevels, storage.writeLevel
+	if topDir == metadataDir {
+		readLevels, writeLevel = []int{metadataNestingLevel}, metadataNestingLevel
+	}
+
+	for _, level := range readLevels {
+		if writeLevel == level {
+			chunkPath := topDir
+			for i := 0; i < level; i++ {
+				chunkPath += chunkID[2*i:2*i+2] + "/"
+			}
+			return chunkPath + chunkID[2*level:], nil
+		}
+	}
+
+	return "", fmt.Errorf("Invalid chunk nesting setup")
 }
 
 // FindChunk finds the chunk with the specified id at the levels one by one as specified by 'readLevels'.
