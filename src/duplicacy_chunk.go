@@ -6,7 +6,6 @@ package duplicacy
 
 import (
 	"bytes"
-	"compress/zlib"
 	"crypto/aes"
 	"crypto/rsa"
 	"crypto/cipher"
@@ -17,14 +16,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash"
-	"io"
 	"os"
 	"runtime"
 
-	"github.com/bkaradzic/go-lz4"
 	"github.com/minio/highwayhash"
-	"github.com/klauspost/reedsolomon"
-	"github.com/klauspost/compress/zstd"
 
 	// This is a fork of github.com/minio/highwayhash at 1.0.1 that computes incorrect hash on
 	// arm64 machines.  We need this fork to be able to read the chunks created by Duplicacy
@@ -144,13 +139,21 @@ func (chunk *Chunk) Reset(hashNeeded bool) {
 		chunk.buffer.Reset()
 	}
 	if hashNeeded {
-		chunk.hasher = chunk.config.NewKeyedHasher(chunk.config.HashKey)
+		if chunk.hasher != nil {
+			chunk.hasher.Reset()
+		} else {
+			chunk.hasher = chunk.config.NewKeyedHasher(chunk.config.HashKey)
+		}
 	} else {
 		chunk.hasher = nil
 	}
 	// A hash-only chunk has no buffer that can be corrupted, so it doesn't need a checksum
 	if hashNeeded && chunk.buffer != nil {
-		chunk.checksum = newChunkChecksum()
+		if chunk.checksum != nil {
+			chunk.checksum.Reset()
+		} else {
+			chunk.checksum = newChunkChecksum()
+		}
 	} else {
 		chunk.checksum = nil
 	}
@@ -214,9 +217,7 @@ func (chunk *Chunk) VerifyChecksum() {
 		return
 	}
 
-	checksum := newChunkChecksum()
-	checksum.Write(chunk.buffer.Bytes())
-	if checksum.Sum64() == chunk.checksum.Sum64() {
+	if highwayhash.Sum64(chunk.buffer.Bytes(), chunkChecksumKey) == chunk.checksum.Sum64() {
 		return
 	}
 
@@ -309,56 +310,17 @@ func (chunk *Chunk) Encrypt(encryptionKey []byte, derivationKey string, isMetada
 	// offset is either 0 or the length of banner + nonce
 
 	if chunk.config.CompressionLevel >= -1 && chunk.config.CompressionLevel <= 9 {
-		deflater, _ := zlib.NewWriterLevel(encryptedBuffer, chunk.config.CompressionLevel)
-		deflater.Write(chunk.buffer.Bytes())
-		deflater.Close()
-	} else if chunk.config.CompressionLevel >= ZSTD_COMPRESSION_LEVEL_FASTEST && chunk.config.CompressionLevel <= ZSTD_COMPRESSION_LEVEL_BEST  {
-		encryptedBuffer.Write([]byte("ZSTD"))
-
-		compressionLevel := zstd.SpeedDefault
-		if chunk.config.CompressionLevel == ZSTD_COMPRESSION_LEVEL_FASTEST {
-			compressionLevel = zstd.SpeedFastest
-		} else if chunk.config.CompressionLevel == ZSTD_COMPRESSION_LEVEL_BETTER {
-			compressionLevel = zstd.SpeedBetterCompression
-		} else if chunk.config.CompressionLevel == ZSTD_COMPRESSION_LEVEL_BEST {
-			compressionLevel = zstd.SpeedBestCompression
-		}
-
-		deflater, err := zstd.NewWriter(encryptedBuffer, zstd.WithEncoderLevel(compressionLevel))
-		if err != nil {
+		if err = encodeZlib(encryptedBuffer, chunk.buffer.Bytes(), chunk.config.CompressionLevel); err != nil {
 			return err
 		}
-
-		// Make sure we have enough space in encryptedBuffer
-		availableLength := encryptedBuffer.Cap() - len(encryptedBuffer.Bytes())
-		maximumLength := deflater.MaxEncodedSize(chunk.buffer.Len())
-		if availableLength < maximumLength {
-			encryptedBuffer.Grow(maximumLength - availableLength)
-		}
-		_, err = deflater.Write(chunk.buffer.Bytes())
-		if err != nil {
-			return fmt.Errorf("ZSTD compression error: %v", err)
-		}
-
-		err = deflater.Close()
-		if err != nil {
-			return fmt.Errorf("ZSTD compression error: %v", err)
+	} else if chunk.config.CompressionLevel >= ZSTD_COMPRESSION_LEVEL_FASTEST && chunk.config.CompressionLevel <= ZSTD_COMPRESSION_LEVEL_BEST {
+		if err = encodeZstd(encryptedBuffer, chunk.buffer.Bytes(), chunk.config.CompressionLevel); err != nil {
+			return err
 		}
 	} else if chunk.config.CompressionLevel == DEFAULT_COMPRESSION_LEVEL {
-		encryptedBuffer.Write([]byte("LZ4 "))
-		// Make sure we have enough space in encryptedBuffer
-		availableLength := encryptedBuffer.Cap() - len(encryptedBuffer.Bytes())
-		maximumLength := lz4.CompressBound(len(chunk.buffer.Bytes()))
-		if availableLength < maximumLength {
-			encryptedBuffer.Grow(maximumLength - availableLength)
+		if err = encodeLZ4(encryptedBuffer, chunk.buffer.Bytes()); err != nil {
+			return err
 		}
-		written, err := lz4.Encode(encryptedBuffer.Bytes()[offset+4:], chunk.buffer.Bytes())
-		if err != nil {
-			return fmt.Errorf("LZ4 compression error: %v", err)
-		}
-		// written is actually encryptedBuffer[offset + 4:], but we need to move the write pointer
-		// and this seems to be the only way
-		encryptedBuffer.Write(written)
 	} else {
 		return fmt.Errorf("Invalid compression level: %d", chunk.config.CompressionLevel)
 	}
@@ -370,8 +332,7 @@ func (chunk *Chunk) Encrypt(encryptionKey []byte, derivationKey string, isMetada
 		dataLength := encryptedBuffer.Len() - offset
 		paddingLength := 256 - dataLength%256
 
-		encryptedBuffer.Write(bytes.Repeat([]byte{byte(paddingLength)}, paddingLength))
-		encryptedBuffer.Write(bytes.Repeat([]byte{0}, gcm.Overhead()))
+		writePKCS7Padding(encryptedBuffer, paddingLength, gcm.Overhead())
 
 		// The encrypted data will be appended to the duplicacy banner and the once.
 		encryptedBytes := gcm.Seal(encryptedBuffer.Bytes()[:offset], nonce,
@@ -386,7 +347,7 @@ func (chunk *Chunk) Encrypt(encryptionKey []byte, derivationKey string, isMetada
 	}
 
 	// Start erasure coding
-	encoder, err := reedsolomon.New(chunk.config.DataShards, chunk.config.ParityShards)
+	encoder, err := getReedSolomonEncoder(chunk.config.DataShards, chunk.config.ParityShards)
 	if err != nil {
 		return err
 	}
@@ -417,17 +378,9 @@ func (chunk *Chunk) Encrypt(encryptionKey []byte, derivationKey string, isMetada
 	header[13] = header[1] ^ header[3] ^ header[5] ^ header[7] ^ header[9] ^ header[11]
 	chunk.buffer.Write(header)
 	// Calculate the highway hash for each shard
-	hashKey := make([]byte, 32)
 	for _, part := range data {
-		hasher, err := highwayhash.New(hashKey)
-		if err != nil {
-			return err
-		}
-		_, err = hasher.Write(part)
-		if err != nil {
-			return err
-		}
-		chunk.buffer.Write(hasher.Sum(nil))
+		sum := highwayhash.Sum(part, erasureHashKey)
+		chunk.buffer.Write(sum[:])
 	}
 
 	// Copy the data
@@ -507,7 +460,6 @@ func (chunk *Chunk) Decrypt(encryptionKey []byte, derivationKey string) (err err
 
 		data := make([][]byte, dataShards + parityShards)
 		recoveryNeeded := false
-		hashKey := make([]byte, 32)
 		availableShards := 0
 		wrongHashDetected := false
 
@@ -518,19 +470,11 @@ func (chunk *Chunk) Decrypt(encryptionKey []byte, derivationKey string) (err err
 				break
 			}
 			// Now verify the hash
-			hasher, err := highwayhash.New(hashKey)
-			if err != nil {
-				return err, false
-			}
-			_, err = hasher.Write(encryptedBuffer.Bytes()[start: start + shardSize])
-			if err != nil {
-				return err, false
-			}
-
-			matched := bytes.Compare(hasher.Sum(nil), encryptedBuffer.Bytes()[hashOffset + i * 32: hashOffset + (i + 1) * 32]) == 0
+			sum := highwayhash.Sum(encryptedBuffer.Bytes()[start: start + shardSize], erasureHashKey)
+			matched := bytes.Equal(sum[:], encryptedBuffer.Bytes()[hashOffset + i * 32: hashOffset + (i + 1) * 32])
 
 			if !matched && runtime.GOARCH == "arm64" {
-				hasher, err := wronghighwayhash.New(hashKey)
+				hasher, err := wronghighwayhash.New(erasureHashKey)
 				if err == nil {
 					_, err = hasher.Write(encryptedBuffer.Bytes()[start: start + shardSize])
 					if err == nil {
@@ -581,7 +525,7 @@ func (chunk *Chunk) Decrypt(encryptionKey []byte, derivationKey string) (err err
 			}
 
 			LOG_WARN("CHUNK_ERASURECODE", "Recovering a %d byte chunk from %d byte shards: %s", chunkSize, shardSize, slots)
-			encoder, err := reedsolomon.New(dataShards, parityShards)
+			encoder, err := getReedSolomonEncoder(dataShards, parityShards)
 			if err != nil {
 				return err, false
 			}
@@ -697,51 +641,13 @@ func (chunk *Chunk) Decrypt(encryptionKey []byte, derivationKey string) (err err
 
 	compressed := encryptedBuffer.Bytes()
 	if len(compressed) > 4 && string(compressed[:4]) == "LZ4 " {
-		chunk.buffer.Reset()
-		decompressed, err := lz4.Decode(chunk.buffer.Bytes(), encryptedBuffer.Bytes()[4:])
-		if err != nil {
-			return err, false
-		}
-
-		chunk.buffer.Write(decompressed)
-		chunk.hasher = chunk.config.NewKeyedHasher(chunk.config.HashKey)
-		chunk.hasher.Write(decompressed)
-		chunk.hash = nil
-		return nil, rewriteNeeded
+		return decodeLZ4(chunk, compressed), rewriteNeeded
 	}
 
 	if len(compressed) > 4 && string(compressed[:4]) == "ZSTD" {
-		chunk.buffer.Reset()
-		chunk.hasher = chunk.config.NewKeyedHasher(chunk.config.HashKey)
-		chunk.hash = nil
-
-		encryptedBuffer.Read(encryptedBuffer.Bytes()[:4])
-		inflater, err := zstd.NewReader(encryptedBuffer)
-		if err != nil {
-			return err, false
-		}
-		defer inflater.Close()
-		if _, err = io.Copy(chunk, inflater); err != nil {
-			return err, false
-		}
-		return nil, rewriteNeeded
+		return decodeZstd(chunk, compressed), rewriteNeeded
 	}
 
-	inflater, err := zlib.NewReader(encryptedBuffer)
-	if err != nil {
-		return err, false
-	}
-
-	defer inflater.Close()
-
-	chunk.buffer.Reset()
-	chunk.hasher = chunk.config.NewKeyedHasher(chunk.config.HashKey)
-	chunk.hash = nil
-
-	if _, err = io.Copy(chunk, inflater); err != nil {
-		return err, false
-	}
-
-	return nil, rewriteNeeded
+	return decodeZlib(chunk, encryptedBuffer), rewriteNeeded
 
 }

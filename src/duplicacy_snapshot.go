@@ -403,7 +403,7 @@ func CreateSnapshotFromDescription(description []byte) (snapshot *Snapshot, err 
 // LoadChunks construct 'ChunkHashes' from the json description.
 func (snapshot *Snapshot) LoadChunks(description []byte) (err error) {
 
-	var root []interface{}
+	var root []string
 	err = json.Unmarshal(description, &root)
 	if err != nil {
 		return err
@@ -411,9 +411,13 @@ func (snapshot *Snapshot) LoadChunks(description []byte) (err error) {
 
 	snapshot.ChunkHashes = make([]string, len(root))
 
-	for i, object := range root {
-		if hashInHex, ok := object.(string); !ok {
-			return fmt.Errorf("Invalid chunk hash is specified in the snapshot")
+	var raw [32]byte
+	for i, hashInHex := range root {
+		if len(hashInHex) == 64 {
+			if _, err := hex.Decode(raw[:], []byte(hashInHex)); err != nil {
+				return fmt.Errorf("The chunk hash %s is not a valid hex string", hashInHex)
+			}
+			snapshot.ChunkHashes[i] = string(raw[:])
 		} else if hash, err := hex.DecodeString(hashInHex); err != nil {
 			return fmt.Errorf("The chunk hash %s is not a valid hex string", hashInHex)
 		} else {
@@ -421,7 +425,7 @@ func (snapshot *Snapshot) LoadChunks(description []byte) (err error) {
 		}
 	}
 
-	return err
+	return nil
 }
 
 // ClearChunks removes loaded chunks from memory
