@@ -5,6 +5,7 @@
 package duplicacy
 
 import (
+	"bufio"
 	"encoding/hex"
 	"encoding/binary"
 	"fmt"
@@ -36,6 +37,7 @@ type ModifiedEntry struct {
 
 type EntryList struct {
 	onDiskFile *os.File                     // the file to store entries
+	onDiskWriter *bufio.Writer              // buffered writer for onDiskFile
 	encoder *msgpack.Encoder                // msgpack encoder for entry serialization
 	entries []*Entry                        // in-memory entry list
 	
@@ -92,7 +94,8 @@ func (entryList *EntryList)createOnDiskFile() error {
 	}
 
 	entryList.onDiskFile = file
-	entryList.encoder = msgpack.NewEncoder(file)
+	entryList.onDiskWriter = bufio.NewWriterSize(file, 64*1024)
+	entryList.encoder = msgpack.NewEncoder(entryList.onDiskWriter)
 
 	err = entryList.encoder.EncodeString(entryList.Token)
 	if err != nil {
@@ -171,6 +174,13 @@ func (entryList *EntryList) CloseOnDiskFile() error {
 
 	if entryList.onDiskFile == nil {
 		return nil
+	}
+
+	if entryList.onDiskWriter != nil {
+		if err := entryList.onDiskWriter.Flush(); err != nil {
+			return err
+		}
+		entryList.onDiskWriter = nil
 	}
 
 	err := entryList.onDiskFile.Sync()
@@ -335,11 +345,16 @@ func (entryList *EntryList) ReadEntries(entryOut func(*Entry)error) (error) {
 			}
 		}
 	} else {
+		if entryList.onDiskWriter != nil {
+			if err := entryList.onDiskWriter.Flush(); err != nil {
+				return err
+			}
+		}
 		_, err := entryList.onDiskFile.Seek(0, os.SEEK_SET)
 		if err != nil {
 			return err
 		}
-		decoder := msgpack.NewDecoder(entryList.onDiskFile)
+		decoder := msgpack.NewDecoder(bufio.NewReaderSize(entryList.onDiskFile, 64*1024))
 
 		_, err = decoder.DecodeString()
 		if err != nil {
@@ -391,6 +406,14 @@ func (entryList *EntryList) SaveIncompleteSnapshot() {
 		}
 	}
 
+	if entryList.onDiskWriter != nil {
+		if err := entryList.onDiskWriter.Flush(); err != nil {
+			LOG_WARN("INCOMPLETE_SAVE", "Failed to flush the on-disk file: %v", err)
+			return
+		}
+		entryList.onDiskWriter = nil
+	}
+
 	err := entryList.onDiskFile.Close()
 	if err != nil {
 		LOG_WARN("INCOMPLETE_SAVE", "Failed to close the on-disk file: %v", err)
@@ -419,13 +442,18 @@ func (entryList *EntryList) SaveIncompleteSnapshot() {
 	}
 
 	defer file.Close()
-	encoder := msgpack.NewEncoder(file)
+	chunkWriter := bufio.NewWriterSize(file, 64*1024)
+	encoder := msgpack.NewEncoder(chunkWriter)
 
 	entryList.Checksum = entryList.CalculateChecksum()
 
 	err = encoder.Encode(entryList)
 	if err != nil {
 		LOG_WARN("INCOMPLETE_SAVE", "Failed to save the incomplete snapshot: %v", err)
+		return
+	}
+	if err = chunkWriter.Flush(); err != nil {
+		LOG_WARN("INCOMPLETE_SAVE", "Failed to flush the incomplete snapshot: %v", err)
 		return
 	}
 

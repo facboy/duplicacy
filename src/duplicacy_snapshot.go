@@ -106,11 +106,6 @@ func (snapshot *Snapshot) ListLocalFiles(top string, nobackupFile string,
 
 func (snapshot *Snapshot)ListRemoteFiles(config *Config, chunkOperator *ChunkOperator, entryOut func(*Entry) bool) {
 
-	var chunks []string
-	for _, chunkHash := range snapshot.FileSequence {
-		chunks = append(chunks, chunkOperator.config.GetChunkIDFromHash(chunkHash))
-	}
-
 	var chunk *Chunk
 	reader := NewSequenceReader(snapshot.FileSequence, func(chunkHash string) []byte {
 		if chunk != nil {

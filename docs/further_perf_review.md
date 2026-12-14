@@ -11,62 +11,46 @@ None of the ten items below were rejected in prior `docs/*_perf.md` investigatio
 
 ## High-impact candidates
 
-### 1. Skip `FindChunk` before `DownloadFile` on the happy path
+### 1. Skip `FindChunk` before `DownloadFile` on the happy path — **Implemented**
 
-`ChunkOperator.DownloadChunk` (`src/duplicacy_chunkoperator.go:400-452`) calls `storage.FindChunk` (a remote `HEAD` or `stat` RPC) before `storage.DownloadFile` on every chunk download.
+`ChunkOperator.tryDirectDownload` (`src/duplicacy_download_perf.go`) tries `ChunkPath(chunkID, isMetadata)` + `DownloadFile` directly on the first attempt of `DownloadChunk` (`src/duplicacy_chunkoperator.go`), falling back to `FindChunk` (legacy multi-level nesting, `separate-metadata` fallback to `chunks/`, or `.fsl` fossils) only on error. `B2Client.call` (`src/duplicacy_b2client.go`) returns immediately on 404 for `GET` instead of retrying.
 
-For storages with a single read nesting level (`FixedNesting`), derive the path with `ChunkPath(chunkID, isMetadata)` and call `DownloadFile` directly, falling back to `FindChunk` (legacy multi-level nesting, `separate-metadata` fallback to `chunks/`, or `.fsl` fossils) only on error. This halves remote RPCs for `restore`, `copy` (source side), `check -chunks`, `cat`, `diff`, `history`, and cache-miss metadata reads.
+### 2. Raise `http.Transport.MaxIdleConnsPerHost` for cloud backends — **Implemented**
 
-Caveat: verify per-backend `DownloadFile` retry behavior on 404/not-found so a missing or fossilized chunk does not burn retries before falling back to `FindChunk`.
+`createHTTPClient(threads)` (`src/duplicacy_download_perf.go`) clones `http.DefaultTransport` with `MaxIdleConnsPerHost = max(threads, 16)` and `MaxIdleConns >= maxIdle*2`, used by `S3Storage`, `B2Client`, `WasabiStorage`, and `WebDAVStorage`.
 
-### 2. Raise `http.Transport.MaxIdleConnsPerHost` for cloud backends
+### 3. Eliminate LZ4 per-chunk allocation and copy (and evaluate `pierrec/lz4/v4`) — **Implemented**
 
-`S3Storage` (`src/duplicacy_s3storage.go:61-74`), `B2Client` (`src/duplicacy_b2client.go:94-96`), `WasabiStorage` (`src/duplicacy_wasabistorage.go:70`), and `WebDAVStorage` (`src/duplicacy_webdavstorage.go:37`) use `http.DefaultTransport` (`MaxIdleConnsPerHost: 2`), forcing repeated TCP+TLS handshakes when `-threads > 2`.
+`Chunk.Encrypt` and `Chunk.Decrypt` (`src/duplicacy_chunk.go`, helpers in `src/duplicacy_chunk_perf.go`) use `github.com/pierrec/lz4/v4` with raw block mode, the 4-byte little-endian length prefix, a pooled `*lz4.Compressor`, and direct writes into `bytes.Buffer.AvailableBuffer()`. Guarded by `TestLZ4CrossCompatibility` in `src/duplicacy_chunk_perf_test.go` against `bkaradzic/go-lz4`.
 
-Clone `http.DefaultTransport` and set `MaxIdleConnsPerHost` to `max(threads, 16)`, scaling `MaxIdleConns` accordingly.
+### 4. Pool ZSTD and Zlib encoders/decoders — **Implemented**
 
-### 3. Eliminate LZ4 per-chunk allocation and copy (and evaluate `pierrec/lz4/v4`)
+`src/duplicacy_chunk_perf.go` pools per-level `*zstd.Encoder` (`WithEncoderConcurrency(1)`), shares a `sync.Once` `*zstd.Decoder` (`WithDecoderConcurrency(1)`), and pools `*zlib.Writer` and `zlib.Reader` instances via `Reset` for `Chunk.Encrypt` and `Chunk.Decrypt`.
 
-In `Chunk.Encrypt` (`src/duplicacy_chunk.go:347-361`) and `Chunk.Decrypt` (`src/duplicacy_chunk.go:699-711`), the slices passed to `github.com/bkaradzic/go-lz4` (`encryptedBuffer.Bytes()[offset+4:]` and `chunk.buffer.Bytes()` after `Reset()`) have `len == 0`. `go-lz4` checks `len(dst) < n` rather than `cap(dst)`, so every chunk allocates a new 4-16 MB slice (plus a 512 KB `hashTable` in `Encode`) and copies the output again via `Write(...)`.
+### 5. Optimize the inner buzhash loop in `ChunkMaker.AddData` — **Implemented**
 
-`go-lz4` writes a 4-byte little-endian uncompressed length followed by a standard LZ4 raw block. Replacing it with `pierrec/lz4/v4` (raw block mode plus the 4-byte little-endian prefix, a pooled `Compressor`, and direct writes into the pre-grown buffer) is binary-compatible and removes both the allocations and the byte-by-byte loop. Guard with a round-trip compatibility test against `bkaradzic/go-lz4`.
-
-### 4. Pool ZSTD and Zlib encoders/decoders
-
-In `Chunk.Encrypt` (`src/duplicacy_chunk.go:311-346`) and `Chunk.Decrypt` (`src/duplicacy_chunk.go:713-745`), `zstd.NewWriter` and `zstd.NewReader` are created per chunk, allocating multi-MB state and spawning background goroutines (`GOMAXPROCS` by default). Pool `zstd.Encoder` and `zstd.Decoder` with `WithEncoderConcurrency(1)` and `WithDecoderConcurrency(1)` (or use goroutine-safe `EncodeAll`/`DecodeAll`).
-
-`zlib.NewWriterLevel` allocates roughly 800 KB per chunk; pool `zlib.Writer` and `zlib.Reader` instances via `Reset`.
-
-### 5. Optimize the inner buzhash loop in `ChunkMaker.AddData`
-
-In `ChunkMaker.AddData` (`src/duplicacy_chunkmaker.go:284-301`), the per-byte scan:
-
-- Executes two circular-buffer wrap-around branches per byte (`out >= bufferCapacity`, `in >= bufferCapacity`). Splitting the scan into at most two contiguous slices removes both branches and enables bounds-check elimination.
-- Recomputes `rotateLeft(maker.randomTable[out], uint(maker.minimumChunkSize))` on every byte for a constant `minimumChunkSize`. Precomputing an `outTable [256]uint64` eliminates the shift and mask per byte.
-- Reads and writes `maker.hashSum` through the struct pointer and checks `i == maxSize-maker.minimumChunkSize-1` on every byte instead of keeping `hashSum` in a local variable and clamping the loop bound.
-
-Produces bit-identical chunk boundaries.
+`ChunkMaker` (`src/duplicacy_chunkmaker.go`, helpers in `src/duplicacy_chunkmaker_perf.go`) precomputes `outTable [256]uint64` for the `minimumChunkSize` rotation, keeps `hashSum` in a local variable, clamps the loop bound, and splits the circular-buffer scan into contiguous slices to remove wrap-around branches. Guarded by `TestChunkMakerEquivalence` in `src/duplicacy_chunkmaker_perf_test.go`.
 
 ## Medium / workload-specific candidates
 
-### 6. Buffer `EntryList` on-disk spill (`incomplete_files`)
+### 6. Buffer `EntryList` on-disk spill (`incomplete_files`) — **Implemented**
 
-In `EntryList.createOnDiskFile` (`src/duplicacy_entrylist.go:88-108`) and `EntryList.ReadEntries` (`src/duplicacy_entrylist.go:338-366`), `msgpack.NewEncoder(file)` and `msgpack.NewDecoder(entryList.onDiskFile)` write and read directly against an unbuffered `*os.File`. Wrap with `bufio.Writer` (flushed before `Sync`) and `bufio.Reader` to avoid per-field syscalls when large backups spill past `maximumInMemoryEntries`.
+`EntryList` (`src/duplicacy_entrylist.go`) wraps `onDiskFile` and `incomplete_chunks` writes/reads in 64 KB `bufio.Writer`/`bufio.Reader` buffers, flushed before `Sync`, `Seek`, and `Close`.
 
-### 7. Use `os.ReadDir` in `ListEntries`
+### 7. Use `os.ReadDir` in `ListEntries` — **Implemented**
 
-`ListEntries` (`src/duplicacy_entry.go:708-741`) calls `ioutil.ReadDir`, which issues `Lstat` on every entry before checking `nobackupFile` or filter patterns. Switching to `os.ReadDir` avoids `Lstat` for directories excluded by `.nobackup` and entries excluded by filters.
+`ListEntries` (`src/duplicacy_entry.go`, `DirEntryCompare` in `src/duplicacy_entry_perf.go`) uses `os.ReadDir` and evaluates `nobackupFile` and `MatchPath` filters before calling `DirEntry.Info()`.
 
-### 8. Reduce allocations in `Snapshot.LoadChunks`, erasure coding, and `Chunk` helpers
+### 8. Reduce allocations in `Snapshot.LoadChunks`, erasure coding, and `Chunk` helpers — **Implemented**
 
-- `Snapshot.LoadChunks` (`src/duplicacy_snapshot.go:404-425`) unmarshals into `[]interface{}` and calls `hex.DecodeString` per chunk. Unmarshaling into `[]string` and decoding into a stack `[32]byte` reduces allocations.
-- Erasure coding (`src/duplicacy_chunk.go:389,420-431,510-530,584`) calls `reedsolomon.New` per chunk (the encoder is reusable and goroutine-safe) and allocates a `highwayhash.New` per shard instead of using `highwayhash.Sum` or a single hasher.
-- `Chunk.Reset` (`src/duplicacy_chunk.go:142-162`) allocates a new `hasher` and `checksum` instead of calling `.Reset()` on existing ones; `VerifyChecksum` (`:217`) can use `highwayhash.Sum64`; PKCS7 padding (`:373-374`) allocates two slices via `bytes.Repeat`.
+- `Snapshot.LoadChunks` (`src/duplicacy_snapshot.go`) unmarshals into `[]string` and decodes 64-char hex hashes into a stack `[32]byte`.
+- Erasure coding (`src/duplicacy_chunk.go`) caches `reedsolomon.Encoder` in a `sync.Map` and uses `highwayhash.Sum`.
+- `Chunk.Reset` reuses existing `hasher`/`checksum` via `.Reset()`, `VerifyChecksum` uses `highwayhash.Sum64`, and PKCS7 padding uses a stack `[256]byte` array.
 
-### 9. Benchmark `golang.org/x/crypto/blake2b` vs `github.com/minio/blake2b-simd`
+### 9. Benchmark `golang.org/x/crypto/blake2b` vs `github.com/minio/blake2b-simd` — **Implemented**
 
-`Config.NewKeyedHasher` and `Config.NewFileHasher` (`src/duplicacy_config.go:317-372`) use `github.com/minio/blake2b-simd` (2016), which lacks arm64 SIMD assembly. `golang.org/x/crypto` is already in `go.mod` and produces identical digests. Benchmark both on amd64 and arm64 before switching.
+`BenchmarkBlake2b` on `linux/amd64` (AMD EPYC, 4 MB payload) measured `golang.org/x/crypto/blake2b` at 1153.73 MB/s unkeyed and 1219.20 MB/s keyed vs `minio/blake2b-simd` at 1116.89 MB/s unkeyed and 1111.75 MB/s keyed (and `x/crypto/blake2b` also avoids the pure-Go fallback on `arm64`). `Config.NewKeyedHasher` and `Config.NewFileHasher` (`src/duplicacy_config.go`) now use `golang.org/x/crypto/blake2b`. Guarded by `TestBlake2bEquivalence`.
 
-### 10. Remove unused `chunks` slice in `Snapshot.ListRemoteFiles`
+### 10. Remove unused `chunks` slice in `Snapshot.ListRemoteFiles` — **Implemented**
 
-`Snapshot.ListRemoteFiles` (`src/duplicacy_snapshot.go:109-112`) builds a `chunks` slice by calling `GetChunkIDFromHash` for every entry in `snapshot.FileSequence` and never reads it. Remove the dead loop.
+Removed the unused `chunks` slice loop in `Snapshot.ListRemoteFiles` (`src/duplicacy_snapshot.go`).

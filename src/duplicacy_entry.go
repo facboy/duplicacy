@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -703,14 +702,12 @@ func ListEntries(top string, path string, patterns []string, nobackupFile string
 
 	fullPath := joinPath(top, path)
 
-	files := make([]os.FileInfo, 0, 1024)
-
-	files, err = ioutil.ReadDir(fullPath)
+	files, err := os.ReadDir(fullPath)
 	if err != nil {
 		return directoryList, nil, err
 	}
 
-	// This binary search works because ioutil.ReadDir returns files sorted by Name() by default
+	// This binary search works because os.ReadDir returns entries sorted by Name().
 	if nobackupFile != "" {
 		ii := sort.Search(len(files), func(ii int) bool { return strings.Compare(files[ii].Name(), nobackupFile) >= 0 })
 		if ii < len(files) && files[ii].Name() == nobackupFile {
@@ -729,16 +726,28 @@ func ListEntries(top string, path string, patterns []string, nobackupFile string
 		normalizedTop += "/"
 	}
 
-	sort.Sort(FileInfoCompare(files))
+	sort.Sort(DirEntryCompare(files))
 
-	for _, f := range files {
-		if f.Name() == DUPLICACY_DIRECTORY {
+	for _, d := range files {
+		if d.Name() == DUPLICACY_DIRECTORY {
+			continue
+		}
+		if len(patterns) > 0 {
+			candidatePath := normalizedPath + d.Name()
+			if d.IsDir() && d.Type()&os.ModeSymlink == 0 && candidatePath[len(candidatePath)-1] != '/' {
+				candidatePath += "/"
+			}
+			if !MatchPath(candidatePath, patterns) {
+				continue
+			}
+		}
+		f, infoErr := d.Info()
+		if infoErr != nil {
+			LOG_WARN("LIST_INFO", "Failed to stat %s: %v", normalizedPath+d.Name(), infoErr)
+			skippedFiles = append(skippedFiles, normalizedPath+d.Name())
 			continue
 		}
 		entry := CreateEntryFromFileInfo(f, normalizedPath)
-		if len(patterns) > 0 && !MatchPath(entry.Path, patterns) {
-			continue
-		}
 		if entry.IsLink() {
 			isRegular := false
 			isRegular, entry.Link, err = Readlink(joinPath(top, entry.Path))
