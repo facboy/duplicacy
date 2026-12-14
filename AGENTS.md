@@ -141,4 +141,7 @@ and the full suite passes with vet enabled.
   layout; when adding a storage backend, mirror an existing one
   (`CreateStorage` branch + `duplicacy_<name>storage.go` + client file if
   needed).
+- Keep diffs in upstream files minimal to simplify rebasing/merging from
+  `upstream/master`: put new helpers and new tests in dedicated new files rather
+  than appending to existing files, and avoid re-indenting untouched blocks.
 - Do not commit or push unless explicitly asked.
