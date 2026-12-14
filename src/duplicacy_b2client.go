@@ -92,7 +92,7 @@ func NewB2Client(applicationKeyID string, applicationKey string, downloadURL str
 	}
 
 	client := &B2Client{
-		HTTPClient:       http.DefaultClient,
+		HTTPClient:       createHTTPClient(threads),
 		ApplicationKeyID: applicationKeyID,
 		ApplicationKey:   applicationKey,
 		DownloadURL:      downloadURL,
@@ -277,6 +277,7 @@ func (client *B2Client) call(threadIndex int, requestURL string, method string, 
 			if http.MethodHead == method {
 				return nil, nil, 0, nil
 			}
+			return nil, nil, 0, fmt.Errorf("URL request '%s' returned %d %s", requestURL, response.StatusCode, e.Message)
 		} else if response.StatusCode == 416 {
 			if http.MethodHead == method {
 				// 416 Requested Range Not Satisfiable

@@ -61,7 +61,7 @@ func CreateWebDAVStorage(host string, port int, username string, password string
 		storageDir: "",
 		useHTTP:    useHTTP,
 
-		client:         http.DefaultClient,
+		client:         createHTTPClient(threads),
 		threads:        threads,
 		directoryCache: make(map[string]int),
 	}

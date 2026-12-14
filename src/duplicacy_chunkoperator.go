@@ -397,6 +397,14 @@ func (operator *ChunkOperator) DownloadChunk(threadIndex int, task ChunkTask) {
 		exist := false
 		var err error
 
+		if downloadAttempt == 0 {
+			if directPath, ok := operator.tryDirectDownload(threadIndex, chunkID, task.isMetadata, chunk); ok {
+				chunkPath = directPath
+				filePath = directPath
+				goto decrypt
+			}
+		}
+
 		// Find the chunk by ID first.
 		chunkPath, exist, _, err = operator.storage.FindChunk(threadIndex, chunkID, false, task.isMetadata)
 		if err != nil {
@@ -464,6 +472,7 @@ func (operator *ChunkOperator) DownloadChunk(threadIndex int, task ChunkTask) {
 			}
 		}
 
+	decrypt:
 		rewriteNeeded := false
 		err, rewriteNeeded = chunk.Decrypt(operator.config.ChunkKey, task.chunkHash)
 		if err != nil {

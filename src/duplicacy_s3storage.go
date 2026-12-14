@@ -64,6 +64,7 @@ func CreateS3Storage(regionName string, endpoint string, bucketName string, stor
 		Endpoint:         aws.String(endpoint),
 		S3ForcePathStyle: aws.Bool(isMinioCompatible),
 		DisableSSL:       aws.Bool(!isSSLSupported),
+		HTTPClient:       createHTTPClient(threads),
 	}
 
 	if len(storageDir) > 0 && storageDir[len(storageDir)-1] != '/' {
