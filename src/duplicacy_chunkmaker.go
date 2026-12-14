@@ -32,6 +32,7 @@ type ChunkMaker struct {
 
 	hashMask    uint64
 	randomTable [256]uint64
+	outTable    [256]uint64
 
 	buffer      []byte
 	bufferSize  int
@@ -82,6 +83,7 @@ func CreateFileChunkMaker(config *Config, hashOnly bool) *ChunkMaker {
 		}
 		randomData = sha256.Sum256(randomData[:])
 	}
+	maker.initOutTable()
 
 	maker.buffer = make([]byte, 2*config.MinimumChunkSize)
 	maker.bufferStart = 0
@@ -111,6 +113,7 @@ func CreateMetaDataChunkMaker(config *Config, chunkSize int) *ChunkMaker {
 	maker.minimumChunkSize = chunkSize / 4
 	maker.bufferCapacity = 2 * maker.minimumChunkSize
 	maker.buffer = make([]byte, maker.bufferCapacity)
+	maker.initOutTable()
 
 	return maker
 }
@@ -278,27 +281,8 @@ func (maker *ChunkMaker) AddData(reader io.Reader, sendChunk func(*Chunk)) (int6
 		}
 
 		// Now check the buzhash of the data in the buffer, shifting one byte at a time.
-		bytes := maker.bufferSize - maker.minimumChunkSize
-		isEOC := false // chunk boundary found
 		maxSize := maker.maximumChunkSize - maker.chunk.GetLength()
-		for i := 0; i < bytes; i++ {
-			out := maker.bufferStart + i
-			if out >= maker.bufferCapacity {
-				out -= maker.bufferCapacity
-			}
-			in := maker.bufferStart + i + maker.minimumChunkSize
-			if in >= maker.bufferCapacity {
-				in -= maker.bufferCapacity
-			}
-
-			maker.hashSum = maker.buzhashUpdate(maker.hashSum, maker.buffer[out], maker.buffer[in], maker.minimumChunkSize)
-			if (maker.hashSum&maker.hashMask) == 0 || i == maxSize-maker.minimumChunkSize-1 {
-				// A chunk is completed.
-				bytes = i + 1 + maker.minimumChunkSize
-				isEOC = true
-				break
-			}
-		}
+		bytes, isEOC := maker.scanBuffer(maker.bufferSize-maker.minimumChunkSize, maxSize)
 
 		fill(bytes)
 		if isEOC {

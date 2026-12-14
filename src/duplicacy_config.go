@@ -25,7 +25,7 @@ import (
 	"io/ioutil"
 	"reflect"
 
-	blake2 "github.com/minio/blake2b-simd"
+	"golang.org/x/crypto/blake2b"
 )
 
 // If encryption is turned off, use this key for HMAC-SHA256 or chunk ID generation etc.
@@ -319,7 +319,7 @@ func (config *Config) NewKeyedHasher(key []byte) hash.Hash {
 	// only zlib compression was supported.  Later SHA256 was replaced by Blake2b and LZ4 was used
 	// for compression (with compression level set to 100).
 	if config.CompressionLevel >= DEFAULT_COMPRESSION_LEVEL {
-		hasher, err := blake2.New(&blake2.Config{Size: 32, Key: key})
+		hasher, err := blake2b.New256(key)
 		if err != nil {
 			LOG_ERROR("HASH_KEY", "Invalid hash key: %x", key)
 		}
@@ -364,7 +364,7 @@ func (config *Config) NewFileHasher() hash.Hash {
 	if SkipFileHash {
 		return &DummyHasher{}
 	} else if config.CompressionLevel >= DEFAULT_COMPRESSION_LEVEL {
-		hasher, _ := blake2.New(&blake2.Config{Size: 32})
+		hasher, _ := blake2b.New256(nil)
 		return hasher
 	} else {
 		return sha256.New()
