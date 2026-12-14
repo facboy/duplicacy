@@ -18,6 +18,7 @@ changed, and how to confirm the result on a given setup. The
 | `init_perf.md` | Why `init` is not worth optimising; nothing changed. |
 | `highwayhash_arm64.md` | The `zipperMerge` symbol collision in `github.com/gilbertchen/highwayhash`. |
 | `branch_review.md` | Duplication and refactoring review of the branch, and the state of each item. |
+| `further_perf_review.md` | Storage-format-compatible performance candidates not yet implemented. |
 
 ## Layout of an investigation
 
